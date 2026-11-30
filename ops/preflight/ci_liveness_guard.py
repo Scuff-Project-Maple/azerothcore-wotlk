@@ -48,10 +48,22 @@ touch none of the ``paths:`` the workflow filters on. Absence is then correct, a
 saying so is the reason the path mirror is pinned to the YAML by a test rather than
 copied by hand (`test_preflight_worlddb.TestCiLivenessGuard`).
 
-A verdict needs evidence, and evidence needs the API. With no token and no reachable
-API the script says ``UNPROVEN`` and exits 2 rather than exiting 0: a check you cannot
-look at is not a check that passed. ``--allow-unproven`` exists for offline use and
-shouts when it is used.
+A verdict needs evidence, and evidence needs the API — but the API is not gated on a
+token, only on the repository being readable. PRO-471 is the fix for that distinction:
+the four reads (``runs_for``, ``newest_run``, ``workflow_id`` and
+``GET /actions/workflows``) are anonymous on a **public** repository and run whether or
+not a token is present, because the whole reason this guard exists — a scheduled fire
+that cannot report its own silence — had made it fire four times without ever looking at
+run history, logging ``UNPROVEN`` each time. Only the two capabilities that genuinely
+require a credential, the ``workflow_dispatch`` probe and ``GET /actions/permissions``,
+are held back for want of a token; a tokenless run still produces a verdict from the
+reads it *can* make and records ``probe: null`` with a ``probeNote`` naming what was
+skipped, so the JSON can never be mistaken for "no runs".
+
+Fail-closed survives the change. A private repository (which answers an anonymous read
+with a 404) and an unreachable API both still yield ``UNPROVEN``, never "no runs" and
+never a pass: the read leaves ``newest_known`` false and records an ``api_error``, and
+``classify()`` refuses. ``--allow-unproven`` exists for offline use and shouts when used.
 
 ``--probe-ref`` is how a suspicion becomes a named cause. Read-only history can show
 that nothing ran; it cannot show *why*, and PRO-441's review standard is that the cause
@@ -74,6 +86,13 @@ permissions flag reads a dead CI as a healthy one. So the probe result outranks 
 flag, and when they disagree the refusal says so in those words. The probe has a side
 effect — a real run of this workflow at that ref, ~6 minutes of a free Linux runner on
 a public repo — so it is opt-in, and the script prints what it caused.
+
+``--probe-ref`` still hard-requires a token, because a dispatch and the permissions read
+are the two things that cannot be answered anonymously. But asking for it without one is
+no longer a no-verdict bail (PRO-471): the script names the capability it had to skip,
+records it as ``probeNote`` beside ``probe: null``, and still emits a verdict from the
+anonymous reads. A skipped probe is never read as ``ACTIONS DISABLED`` — that verdict
+still requires the dispatch's own 422 answer.
 
 No MySQL, no Docker, no deploy host. Standard library only.
 """
@@ -112,6 +131,14 @@ GATE_PATHS = [
 NOT_YET = ("queued", "waiting", "pending", "requested", "action_required", "in_progress")
 
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
+
+# The two capabilities in this script that genuinely require a credential. Named in one
+# place so the `--probe-ref` refusal and the `probeNote` it records cannot drift apart.
+# Everything else — the four reads — is answered anonymously on a public repository, and
+# gating those on a token is the PRO-471 defect that let the guard fire silently.
+TOKEN_ONLY = ("the `workflow_dispatch` probe "
+              "(`POST /actions/workflows/<id>/dispatches`) and "
+              "`GET /actions/permissions`")
 
 
 def _when(value: str | None):
@@ -211,7 +238,9 @@ def classify(head: str, changed: list[str], runs: list[dict],
         verdict.update(
             verdict=None,
             why=f"cannot read the API: {api_error}",
-            fixOwner="whoever merged: re-run with a token, or with --allow-unproven "
+            fixOwner="whoever merged: the reads are anonymous on a public repository, so "
+                     "first check the API was reachable; a token is only what a private "
+                     "repository needs. Or re-run with --allow-unproven "
                      "and a shouted warning")
         verdict["verdict"] = "UNPROVEN"
         return verdict
@@ -271,7 +300,10 @@ def classify(head: str, changed: list[str], runs: list[dict],
             why=(f"in scope ({', '.join(gate_hits[:3])}) with no run found, but the "
                  f"repository's run history was never read, so 'nothing ran' would be a "
                  f"claim with no evidence behind it"),
-            fixOwner="whoever merged: re-run with a token, or with --allow-unproven and "
+            fixOwner="whoever merged: re-run — the history reads are anonymous on a public "
+                     "repository, so a failure there is connectivity or rate limit, not a "
+                     "missing token (a token is what a private repository needs); or run "
+                     "with --allow-unproven and "
                      "a shouted warning")
         return verdict
 
@@ -553,20 +585,48 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.get(args.token_env) or os.environ.get("GITHUB_TOKEN")
     gh = Github(token, args.repo, args.api)
 
+    # PRO-471: the reads are anonymous on a public repository, so they run whether or not
+    # a token is present. Gating them on `if token` was the defect — a tokenless fire of
+    # the PRO-470 routine never looked at run history and logged UNPROVEN four times over.
+    # A private repository (which answers an anonymous read with a 404) and an unreachable
+    # API still fail closed: the read records `gh.error` / leaves `newest_known` false and
+    # classify() returns UNPROVEN, never "no runs" and never a pass.
+    #
+    # `/actions/permissions` is the exception. It is an auth-only endpoint (actions:read)
+    # that 404s unauthenticated, so asking without a token answers nothing and is not
+    # evidence of a disabled Actions; it stays behind the token, paired with the dispatch
+    # probe as the two capabilities a tokenless run cannot exercise.
     permissions = gh.permissions() if token else {}
-    wf_id = gh.workflow_id(WORKFLOW_FILE) if token else None
+    wf_id = gh.workflow_id(WORKFLOW_FILE)          # public read, runs unauthenticated
 
     print(f"liveness: repo={args.repo} workflow={WORKFLOW_FILE!r} "
-          f"token={'yes' if token else 'NO'} "
+          f"token={'yes' if token else 'NO (public reads only)'} "
           f"actions.enabled={permissions.get('enabled', '?')} "
           f"allowed_actions={permissions.get('allowed_actions', '?')}")
 
     probe: dict | None = None
-    if args.probe_ref:
-        if not token:
-            print("liveness: --probe-ref needs a token", file=sys.stderr)
-            return 1
+    probe_note: str | None = None
+    if not token:
+        # The dispatch probe and the permissions read are the only things a token buys
+        # here; without one they are skipped and named, and the verdict is still produced
+        # from the anonymous reads. `probe: null` in the JSON alongside this note can
+        # therefore never be read as "there were no runs".
+        probe_note = (f"probe is null because {TOKEN_ONLY} were skipped: both need a "
+                      f"token and none is present. This is NOT a claim that no runs "
+                      f"exist — the run history below was read anonymously; only the "
+                      f"dispatch probe and the Actions settings read went unexercised.")
+        if args.probe_ref:
+            print(f"liveness: --probe-ref requested but no token is present — skipping "
+                  f"{TOKEN_ONLY}. A verdict is still produced from the anonymous reads "
+                  f"below; this is not a no-verdict bail. To name a cause with a real "
+                  f"dispatch, set ${args.token_env} (or $GITHUB_TOKEN) and re-run.",
+                  file=sys.stderr)
+    elif args.probe_ref:
         if wf_id is None:
+            probe_note = (f"probe is null because {WORKFLOW_FILE} is not registered as "
+                          f"an active workflow, so there is no workflow id to dispatch "
+                          f"against. A workflow that is not registered cannot run, which "
+                          f"is its own answer — see NOT SCHEDULED below.")
             print(f"liveness: --probe-ref refused: {WORKFLOW_FILE} is not registered as "
                   f"an active workflow in this repository. A workflow that is not "
                   f"registered cannot run, which is its own answer — see NOT SCHEDULED "
@@ -580,12 +640,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"liveness: PROBE refused: HTTP {probe['status']} "
                       f"{probe['message']!r} — recorded verbatim as the cause.")
+    else:
+        probe_note = (f"read-only run: --probe-ref not given, so {TOKEN_ONLY} were not "
+                      f"exercised. Reads were made anonymously against the public API.")
 
     since = (datetime.now(timezone.utc)
              - timedelta(days=args.lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    newest = gh.newest_run(since) if token else []
-    pushed_hint = str(newest[0].get("created_at") or "") if newest else ""
-    print(f"liveness: newest run in repo of any workflow = {pushed_hint or 'NONE'} "
+    newest = gh.newest_run(since)                   # public read, runs unauthenticated
+    if gh.newest_known:
+        pushed_hint = (str(newest[0].get("created_at") or "") if newest
+                       else "NONE (no run of any workflow in the window)")
+    else:
+        pushed_hint = ("UNKNOWN — the newest-run query never returned HTTP 200"
+                       + ("" if token else " on an anonymous read; a private repository "
+                                           "or an unreachable API answers this way, so "
+                                           "'no runs' would be a fabrication"))
+    print(f"liveness: newest run in repo of any workflow = {pushed_hint} "
           f"(lookback {args.lookback_days}d, i.e. since {since})")
 
     results = []
@@ -595,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
             sha = full if SHA40.match(full or "") else sha
         changed = git_changed(repo_dir, args.base or f"{sha}^", sha)
         pushed_at = args.pushed_after or git_field(repo_dir, sha, "%cI")
-        runs = gh.runs_for(sha) if token else []
+        runs = gh.runs_for(sha)                     # public read, runs unauthenticated
         v = classify(sha, changed, runs, newest, pushed_at,
                      api_error=gh.error, probe=probe, permissions=permissions,
                      lookback_days=args.lookback_days,
@@ -612,7 +682,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(
-            {"repo": args.repo, "probe": probe, "permissions": permissions,
+            {"repo": args.repo, "probe": probe, "probeNote": probe_note,
+             "permissions": permissions,
              "newestRun": newest[:1], "commits": results}, indent=2, default=str))
 
     failing = [r for r in results if EXIT_FOR.get(r["verdict"], 2) != 0]

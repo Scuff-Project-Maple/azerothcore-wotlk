@@ -971,8 +971,14 @@ python3 ops/preflight/ci_liveness_guard.py --sha <commit> --probe-ref Playerbot
 
 Three properties are what make it worth the thirty seconds it costs to run:
 
-- **A green it did not see is not a pass.** `UNPROVEN` exits 2, including when no token is in
-  the environment. `--allow-unproven` exists for offline use: it prints a banner and changes
+- **A green it did not see is not a pass, and a token is not what makes a read count.** The
+  repository is public, so the history reads (`runs_for`, `newest_run`, `GET
+  /actions/workflows`) run unauthenticated and produce a real verdict with no token in the
+  environment; the only capability that needs a token is the opt-in `--probe-ref` dispatch and
+  the `GET /actions/permissions` lookup, and when those are skipped the JSON records
+  `"probe": null` plus a `probeNote` naming exactly what was not attempted. `UNPROVEN` exits 2
+  for the reads that genuinely could not be answered — an unreachable API, or a private
+  repository read anonymously — and `--allow-unproven` exists for offline use: it prints a banner and changes
   the closing line to *"a decision to merge without reading the check, not a pass"*. An empty
   list from a query that was never made is not evidence of anything, and the first draft of
   this guard printed "no workflow has run in this repository in the last 30 days" on a run that

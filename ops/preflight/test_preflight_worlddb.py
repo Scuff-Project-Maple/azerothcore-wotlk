@@ -10132,6 +10132,171 @@ class TestCiLivenessGuard(unittest.TestCase):
                                         "the README's verdict table")
         self.assertIn("ci_liveness_guard.py", readme)
 
+    # ------------------------------------------ PRO-471: the tokenless fire, driven via main() ---
+
+    # The PRO-441 tests above pin `classify()`, which was never the broken part. PRO-471's
+    # defect was in `main()`: every read — `runs_for`, `newest_run`, `workflow_id` — was
+    # gated behind `if token`, and `--probe-ref` returned 1 before any read ran. A
+    # tokenless fire of the PRO-470 routine therefore never queried the API and logged
+    # UNPROVEN four times. Only tests that drive `main()` can fail when the reads are put
+    # back behind the token, so these call `main()` directly with `Github` and the git
+    # helpers replaced — the network never touched, the recorded PRO-441 verdict replayed.
+
+    HEAD_SHA = "b0c8f6b158a588b2ccdf62ae1d34e51036f8c184"
+
+    def _gh_factory(self, **cfg):
+        """A `Github` stand-in shaped by cfg, recording every read `main()` asks of it.
+
+        cfg keys: runs (list for runs_for), newest (created_at for newest_run),
+        fail (simulate an unreachable API), status (simulate a private/404 read),
+        perms, wf_id. `newest_known` turns true only on the path that returns a real
+        list, mirroring the shipped class.
+        """
+        made = {"instances": []}
+
+        class _Fake:
+            def __init__(self, token, repo, api="https://api.github.com"):
+                self.token = token
+                self.repo = repo
+                self.api = api
+                self.error = None
+                self.newest_known = False
+                self.reads = []
+                self.probe_calls = []
+                made["instances"].append(self)
+
+            def runs_for(self, sha):
+                self.reads.append("runs_for")
+                if cfg.get("fail"):
+                    self.error = self.error or "GET runs?head_sha: URLError unreachable"
+                    return []
+                if cfg.get("status"):
+                    self.error = self.error or f"GET runs -> HTTP {cfg['status']}"
+                    return []
+                return list(cfg.get("runs", []))
+
+            def newest_run(self, since=None):
+                self.reads.append("newest_run")
+                if cfg.get("fail"):
+                    self.error = self.error or "GET runs (newest): URLError unreachable"
+                    return []
+                if cfg.get("status"):
+                    self.error = self.error or f"GET runs (newest) -> HTTP {cfg['status']}"
+                    return []
+                self.newest_known = True
+                n = cfg.get("newest")
+                if n is None:
+                    return []
+                return [{"name": "ubuntu-build", "status": "completed",
+                         "conclusion": "success", "event": "push", "id": 99,
+                         "created_at": n}]
+
+            def permissions(self):
+                self.reads.append("permissions")
+                return dict(cfg.get("perms", {}))
+
+            def workflow_id(self, path):
+                self.reads.append("workflow_id")
+                return cfg.get("wf_id")
+
+            def probe_dispatch(self, wf_id, ref):
+                self.probe_calls.append((wf_id, ref))
+                return {"status": 204, "message": None, "ref": ref,
+                        "disabled": False, "started": True}
+
+        return _Fake, made
+
+    def _run_main(self, *, cfg, changed, extra=()):
+        factory, made = self._gh_factory(**cfg)
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "verdicts.json"
+            argv = ["--repo", "Scuff-Project-Maple/azerothcore-wotlk",
+                    "--sha", self.HEAD_SHA, "--pushed-after", self.PUSHED,
+                    "--repo-dir", td, "--json", str(jp), *extra]
+            with contextlib.ExitStack() as stack:
+                # Force the no-token path regardless of the runner's own environment.
+                stack.enter_context(mock.patch.dict(
+                    "os.environ", {"GH_TOKEN": "", "GITHUB_TOKEN": ""}))
+                stack.enter_context(mock.patch.object(live, "Github", factory))
+                stack.enter_context(mock.patch.object(live, "git_changed",
+                                                      return_value=list(changed)))
+                stack.enter_context(mock.patch.object(live, "git_field",
+                                                      return_value=self.PUSHED))
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                rc = live.main(argv)
+            doc = json.loads(jp.read_text()) if jp.exists() else None
+        self.assertEqual(1, len(made["instances"]), "main() should build exactly one Github")
+        return rc, out.getvalue(), err.getvalue(), doc, made["instances"][0]
+
+    def test_tokenless_public_in_scope_uses_anonymous_reads_and_says_not_running(self):
+        """A public repository answers anonymous reads, so a tokenless fire must reach a
+        real verdict — this is the four-silent-fires regression."""
+        rc, out, err, doc, gh = self._run_main(
+            cfg={"runs": [], "newest": self.LAST_ALIVE}, changed=self.IN_SCOPE)
+        self.assertEqual(2, rc)
+        self.assertEqual("NOT RUNNING", doc["commits"][0]["verdict"])
+        self.assertIn("newest_run", gh.reads,
+                      "main() must query the newest run even with no token — gating it "
+                      "behind `if token` is precisely the PRO-471 defect")
+        self.assertIn("runs_for", gh.reads)
+        self.assertFalse(gh.token)
+        self.assertTrue(gh.newest_known)
+        # criterion 4: a tokenless record carries probe:null plus a note naming the
+        # capability that was skipped, so it can never be misread as "there were no runs".
+        self.assertIsNone(doc["probe"])
+        self.assertIn("workflow_dispatch", doc["probeNote"])
+        self.assertIn("permissions", doc["probeNote"])
+
+    def test_tokenless_unreachable_api_is_unproven_not_no_runs(self):
+        rc, out, err, doc, gh = self._run_main(cfg={"fail": True}, changed=self.OUT_SCOPE)
+        self.assertEqual(2, rc)
+        self.assertEqual("UNPROVEN", doc["commits"][0]["verdict"])
+        self.assertNotEqual("OUT OF SCOPE", doc["commits"][0]["verdict"])
+        self.assertFalse(gh.newest_known)
+        self.assertNotIn("no workflow has run", out + err,
+                         "an unreachable API must never be phrased as a repository that "
+                         "has no runs")
+
+    def test_tokenless_private_repo_is_unproven_not_out_of_scope(self):
+        """A private repository answers an anonymous read with a 404. That is the same
+        absence of evidence as an unreachable API, and must not become OUT OF SCOPE."""
+        rc, out, err, doc, gh = self._run_main(cfg={"status": 404}, changed=self.OUT_SCOPE)
+        self.assertEqual(2, rc)
+        self.assertEqual("UNPROVEN", doc["commits"][0]["verdict"])
+        self.assertNotEqual("OUT OF SCOPE", doc["commits"][0]["verdict"],
+                            "a 404 from a private repository is not evidence the merge "
+                            "was out of the workflow's scope")
+
+    def test_tokenless_probe_ref_still_emits_a_verdict_and_names_the_skip(self):
+        """--probe-ref without a token is still refused, but as a named skip that keeps
+        the verdict — not the old `return 1` that produced silence."""
+        rc, out, err, doc, gh = self._run_main(
+            cfg={"runs": [], "newest": self.LAST_ALIVE}, changed=self.IN_SCOPE,
+            extra=["--probe-ref", "Playerbot"])
+        self.assertNotEqual(1, rc, "--probe-ref without a token must not bail with no verdict")
+        self.assertEqual(live.EXIT_FOR["NOT RUNNING"], rc)
+        self.assertEqual([], gh.probe_calls, "no dispatch may be attempted without a token")
+        self.assertIsNone(doc["probe"])
+        self.assertIn("workflow_dispatch", doc["probeNote"])
+        self.assertIn("permissions", doc["probeNote"])
+        self.assertIn("no token", err)
+
+    def test_newest_known_becomes_true_only_on_a_real_200(self):
+        """`newest_known` is the flag that separates "no runs" from "never looked", so it
+        may only turn true on an actual HTTP 200 — never on a 404 that also yields []."""
+        with mock.patch.object(live.Github, "_req",
+                               return_value=(404, {"message": "Not Found"})):
+            gh = live.Github(None, "Scuff-Project-Maple/azerothcore-wotlk")
+            self.assertEqual([], gh.newest_run("2026-01-01T00:00:00Z"))
+            self.assertFalse(gh.newest_known, "a 404 is not a repository with no runs")
+        with mock.patch.object(live.Github, "_req",
+                               return_value=(200, {"workflow_runs": [{"created_at": "x"}]})):
+            gh = live.Github(None, "Scuff-Project-Maple/azerothcore-wotlk")
+            self.assertEqual(1, len(gh.newest_run("2026-01-01T00:00:00Z")))
+            self.assertTrue(gh.newest_known)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
