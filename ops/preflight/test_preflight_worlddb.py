@@ -16,6 +16,7 @@ import json
 import re
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 from argparse import Namespace
 from pathlib import Path
@@ -10131,6 +10132,130 @@ class TestCiLivenessGuard(unittest.TestCase):
             self.assertIn(name, readme, f"{name} is emitted by the guard but is not in "
                                         "the README's verdict table")
         self.assertIn("ci_liveness_guard.py", readme)
+
+
+class _FakeHttpResponse:
+    def __init__(self, body):
+        self._body = body
+
+    def read(self):
+        return self._body if isinstance(self._body, bytes) else self._body.encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestCiLivenessBrokerAuth(unittest.TestCase):
+    """PRO-475: a managed run materialises GH_TOKEN from the broker, not the env.
+
+    The old guard read GH_TOKEN and GITHUB_TOKEN, found neither, and logged UNPROVEN.
+    That verdict was true of the environment it looked in and false of the run: the host
+    injects a broker capability instead of the token, and the token appears only when the
+    client exchanges it. These tests pin the exchange, the env-first ordering, and that
+    every failure still returns no credential, so `classify()` can only say UNPROVEN —
+    never a fabricated PRESENT.
+    """
+
+    BROKER_ENV = {
+        "PAPERCLIP_GITHUB_BROKER_URL": "http://127.0.0.1:3100",
+        "PAPERCLIP_GITHUB_BROKER_TOKEN": "capability-xyz",
+        "PAPERCLIP_API_KEY": "run-jwt-abc",
+    }
+
+    @staticmethod
+    def _opener(payload=None, *, error=None, seen=None):
+        def _open(request):
+            if seen is not None:
+                seen.append(request)
+            if error is not None:
+                raise error
+            body = payload if isinstance(payload, (bytes, str)) else json.dumps(payload)
+            return _FakeHttpResponse(body)
+        return _open
+
+    def test_env_token_wins_and_broker_is_not_contacted(self):
+        seen = []
+        env = dict(self.BROKER_ENV, GH_TOKEN="ghs_from_env")
+        token, detail = live.resolve_github_token(
+            "GH_TOKEN", env, self._opener({"status": "available"}, seen=seen))
+        self.assertEqual("ghs_from_env", token)
+        self.assertEqual("env:GH_TOKEN", detail)
+        self.assertEqual([], seen, "the broker must not be called when GH_TOKEN is set")
+
+    def test_github_token_is_the_second_env_choice(self):
+        token, detail = live.resolve_github_token(
+            "GH_TOKEN", {"GITHUB_TOKEN": "ghs_secondary"},
+            self._opener(error=AssertionError("broker must not be called")))
+        self.assertEqual("ghs_secondary", token)
+        self.assertEqual("env:GITHUB_TOKEN", detail)
+
+    def test_broker_exchange_returns_the_minted_token(self):
+        seen = []
+        token, detail = live.resolve_github_token(
+            "GH_TOKEN", dict(self.BROKER_ENV),
+            self._opener({"status": "available", "env": {"GH_TOKEN": "ghs_minted"}},
+                         seen=seen))
+        self.assertEqual("ghs_minted", token)
+        self.assertIn("available", detail)
+        self.assertNotIn("ghs_minted", detail, "provenance must not leak the token")
+        self.assertEqual(1, len(seen))
+        request = seen[0]
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual("http://127.0.0.1:3100/runtime-tools/github/credentials",
+                         request.full_url)
+        self.assertEqual("Bearer run-jwt-abc", request.get_header("Authorization"))
+        self.assertEqual("capability-xyz",
+                         request.get_header("X-paperclip-github-capability"))
+
+    def test_broker_reports_unavailable_fails_closed(self):
+        token, detail = live.broker_credential(
+            self.BROKER_ENV, self._opener({"status": "unavailable"}))
+        self.assertIsNone(token)
+        self.assertIn("unavailable", detail)
+
+    def test_broker_available_without_token_fails_closed(self):
+        token, detail = live.broker_credential(
+            self.BROKER_ENV, self._opener({"status": "available", "env": {}}))
+        self.assertIsNone(token)
+        self.assertIn("GH_TOKEN", detail)
+
+    def test_broker_http_error_fails_closed(self):
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:3100/runtime-tools/github/credentials", 401, "nope",
+            {}, io.BytesIO(b"{}"))
+        token, detail = live.broker_credential(self.BROKER_ENV, self._opener(error=error))
+        self.assertIsNone(token)
+        self.assertIn("401", detail)
+
+    def test_broker_transport_error_fails_closed(self):
+        error = urllib.error.URLError("connection refused")
+        token, detail = live.broker_credential(self.BROKER_ENV, self._opener(error=error))
+        self.assertIsNone(token)
+        self.assertIn("URLError", detail)
+
+    def test_missing_broker_vars_do_not_touch_the_network(self):
+        for name in self.BROKER_ENV:
+            env = {k: v for k, v in self.BROKER_ENV.items() if k != name}
+            with self.subTest(missing=name):
+                token, detail = live.broker_credential(
+                    env, self._opener(error=AssertionError("must not call")))
+                self.assertIsNone(token)
+                self.assertIn(name, detail)
+
+    def test_non_json_broker_body_fails_closed(self):
+        token, detail = live.broker_credential(
+            self.BROKER_ENV, self._opener("<html>gateway</html>"))
+        self.assertIsNone(token)
+        self.assertIn("non-JSON", detail)
+
+    def test_no_credential_anywhere_still_resolves_to_none(self):
+        token, detail = live.resolve_github_token(
+            "GH_TOKEN", {}, self._opener(error=AssertionError("must not call")))
+        self.assertIsNone(token)
+        self.assertIn("broker unavailable", detail)
 
 
 if __name__ == "__main__":

@@ -978,6 +978,17 @@ Three properties are what make it worth the thirty seconds it costs to run:
   this guard printed "no workflow has run in this repository in the last 30 days" on a run that
   had not asked — a true sentence about PRO-441 produced by a machine with no basis for it,
   which is precisely how a fabricated diagnosis gets believed.
+- **It asks the managed broker when the environment has no token (PRO-475).** A managed run
+  does not receive `GH_TOKEN`; it receives `PAPERCLIP_GITHUB_BROKER_URL` and a
+  `PAPERCLIP_GITHUB_BROKER_TOKEN` capability, and the credential appears only when the client
+  POSTs the capability to `<broker>/runtime-tools/github/credentials` with the run's
+  `PAPERCLIP_API_KEY`. An environment token (`--token-env`, default `GH_TOKEN`, then
+  `GITHUB_TOKEN`) still wins; the broker is the fallback. The exchange never fabricates a
+  credential: a missing capability, a non-`available` status, an HTTP or transport error, or a
+  body without `env.GH_TOKEN` all resolve to *no token*, so the next thing the guard can say is
+  still `UNPROVEN` and never a pass. The provenance (`env:GH_TOKEN` or
+  `broker exchange -> status='available'`) is printed and written to `--json` under `auth`;
+  the token itself never is.
 - **Absence is separated from red, and a dead Actions from a dead trigger.** `NOT RUNNING` and
   `NOT SCHEDULED` page different people, so the branch that chooses between them is not allowed
   to fall through on a bad input: unparseable timestamps produce `UNPROVEN`, and the two sides

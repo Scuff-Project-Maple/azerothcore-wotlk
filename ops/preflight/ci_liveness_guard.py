@@ -478,6 +478,90 @@ class Github:
                 "started": code == 204}
 
 
+# --------------------------------------------------------- credential plumbing (PRO-475) ---
+
+# Where the managed broker hands out a GitHub credential. The host injects the base URL
+# and a capability token, not the credential itself; the client has to ask.
+BROKER_CREDENTIALS_PATH = "/runtime-tools/github/credentials"
+
+
+def broker_credential(environ=None, opener=None) -> tuple[str | None, str]:
+    """Exchange the managed GitHub broker capability for a token.
+
+    A managed run does not put ``GH_TOKEN`` in the environment. It sets
+    ``PAPERCLIP_GITHUB_BROKER_URL`` and a ``PAPERCLIP_GITHUB_BROKER_TOKEN`` capability,
+    and expects the client to POST the capability to the broker with the run's
+    ``PAPERCLIP_API_KEY``. Reading the environment and finding no ``GH_TOKEN`` is
+    therefore not proof that no credential exists — it is proof that nobody asked.
+    PRO-474 ran the old guard in exactly that state and logged ``UNPROVEN`` four times.
+
+    Returns ``(token, detail)``. ``detail`` is provenance for the console and the JSON
+    report and never contains the token. Every failure returns ``(None, reason)`` instead
+    of raising, so the verdict logic is unchanged: no credential is still ``UNPROVEN``,
+    never a pass.
+    """
+    env = os.environ if environ is None else environ
+    fetch = urllib.request.urlopen if opener is None else opener
+    url = (env.get("PAPERCLIP_GITHUB_BROKER_URL") or "").strip()
+    capability = (env.get("PAPERCLIP_GITHUB_BROKER_TOKEN") or "").strip()
+    api_key = (env.get("PAPERCLIP_API_KEY") or "").strip()
+    missing = [name for name, value in (
+        ("PAPERCLIP_GITHUB_BROKER_URL", url),
+        ("PAPERCLIP_GITHUB_BROKER_TOKEN", capability),
+        ("PAPERCLIP_API_KEY", api_key)) if not value]
+    if missing:
+        return None, f"broker unavailable: {', '.join(missing)} not set"
+
+    request = urllib.request.Request(
+        url.rstrip("/") + BROKER_CREDENTIALS_PATH,
+        data=b"{}",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "x-paperclip-github-capability": capability,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "acore-worlddb-preflight-liveness",
+        })
+    try:
+        with fetch(request) as response:
+            raw = response.read().decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        return None, f"broker exchange -> HTTP {exc.code}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, f"broker exchange failed: {type(exc).__name__}: {exc}"
+    try:
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        return None, "broker exchange returned a non-JSON body"
+    if not isinstance(body, dict):
+        return None, "broker exchange returned an unexpected body"
+    status = body.get("status")
+    credentials = body.get("env") if isinstance(body.get("env"), dict) else {}
+    token = credentials.get("GH_TOKEN") or credentials.get("GITHUB_TOKEN")
+    if status != "available" or not token:
+        return None, (f"broker reports status={status!r} without a GH_TOKEN "
+                      f"in env")
+    return token, f"broker exchange -> status={status!r}"
+
+
+def resolve_github_token(token_env: str, environ=None,
+                         opener=None) -> tuple[str | None, str]:
+    """Pick the credential: the environment first, then the managed broker.
+
+    The token-from-env path stays first (PRO-475 requirement 1). It is synchronous, needs
+    no network round-trip, and is what a developer running the guard by hand has. The
+    broker is the fallback for a managed run, where the host deliberately does not
+    materialise the token until something asks for it.
+    """
+    env = os.environ if environ is None else environ
+    for name in (token_env, "GITHUB_TOKEN"):
+        value = (env.get(name) or "").strip()
+        if value:
+            return value, f"env:{name}"
+    return broker_credential(env, opener)
+
+
 # -------------------------------------------------------------------------- git glue ---
 
 def git_changed(repo_dir: Path, base: str, head: str) -> list[str]:
@@ -550,14 +634,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         shas = [head]
 
-    token = os.environ.get(args.token_env) or os.environ.get("GITHUB_TOKEN")
+    token, auth = resolve_github_token(args.token_env)
     gh = Github(token, args.repo, args.api)
 
     permissions = gh.permissions() if token else {}
     wf_id = gh.workflow_id(WORKFLOW_FILE) if token else None
 
     print(f"liveness: repo={args.repo} workflow={WORKFLOW_FILE!r} "
-          f"token={'yes' if token else 'NO'} "
+          f"token={'yes' if token else 'NO'} ({auth}) "
           f"actions.enabled={permissions.get('enabled', '?')} "
           f"allowed_actions={permissions.get('allowed_actions', '?')}")
 
@@ -612,7 +696,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(
-            {"repo": args.repo, "probe": probe, "permissions": permissions,
+            {"repo": args.repo, "auth": {"detail": auth, "authenticated": bool(token)},
+             "probe": probe, "permissions": permissions,
              "newestRun": newest[:1], "commits": results}, indent=2, default=str))
 
     failing = [r for r in results if EXIT_FOR.get(r["verdict"], 2) != 0]
